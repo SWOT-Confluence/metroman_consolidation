@@ -137,16 +137,20 @@ class process_reaches():
         # Match each SWOT time to the first equal setfile time (vectorized).
         # np.unique returns sorted unique times plus the first index of each.
         uniq_t, first_idx = np.unique(tsf, return_index=True)
-        pos = np.searchsorted(uniq_t, tswot)
-        pos_clipped = np.clip(pos, 0, len(uniq_t) - 1)
-        matched = (pos < len(uniq_t)) & (uniq_t[pos_clipped] == tswot)
-        src = first_idx[pos_clipped]
 
         # np.nan wherever a SWOT time has no matching setfile time
         output_Qsetfile = np.full(len(tswot), np.nan)
         output_qu_setfile = np.full(len(tswot), np.nan)
-        output_Qsetfile[matched] = allq_row[src[matched]]
-        output_qu_setfile[matched] = qu_row[src[matched]]
+
+        # An empty setfile time axis (or empty SWOT times) matches nothing; skip
+        # the lookup, since clipping to len(uniq_t) - 1 would index an empty array.
+        if len(uniq_t) > 0 and len(tswot) > 0:
+            pos = np.searchsorted(uniq_t, tswot)
+            pos_clipped = np.clip(pos, 0, len(uniq_t) - 1)
+            matched = (pos < len(uniq_t)) & (uniq_t[pos_clipped] == tswot)
+            src = first_idx[pos_clipped]
+            output_Qsetfile[matched] = allq_row[src[matched]]
+            output_qu_setfile[matched] = qu_row[src[matched]]
 
 
         self.data_dict[reach_id][os.path.basename(a_file).split('_')[0]] = {
