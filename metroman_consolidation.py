@@ -12,6 +12,7 @@ import argparse
 import os
 import glob
 import json
+import time
 import netCDF4 as ncf
 import numpy as np
 
@@ -54,12 +55,15 @@ class process_reaches():
         return cont, cont_number
 
     def find_reach_ids(self):
+        # One directory listing for the whole run. Builds a reach_id -> [set files]
+        # index so parse_data doesn't need to glob the directory once per reach.
         all_output_files = glob.glob(os.path.join(self.indir, f'{self.cont_number}*.nc'))
-        print(all_output_files)
-        all_reach_ids = []
-        all_reach_ids = [os.path.basename(i).split('_')[0].split('-') for i in all_output_files]
-        all_reach_ids = list(set(sum(all_reach_ids, [])))
-        return all_reach_ids
+        print(f'Found {len(all_output_files)} set files for continent {self.cont_number}', flush=True)
+        self.reach_files = {}
+        for path in all_output_files:
+            for reach_id in os.path.basename(path).split('_')[0].split('-'):
+                self.reach_files.setdefault(reach_id, []).append(path)
+        return list(self.reach_files.keys())
 
     def find_reach_nt(self, reach_id):
                 # open swot file for this reach
@@ -93,8 +97,7 @@ class process_reaches():
         t_str.long_name= 'swot timeseries "time" variable.'
 
         time_str = [''.join([b.decode('utf-8') for b in sublist]) for sublist in self.tswot_str]
-        for i, single_time_str in enumerate(time_str):
-            t_str[i] = single_time_str
+        t_str[:] = np.array(time_str, dtype=object)  # single write instead of one per time step
             
         for key in list(data_dict[reach_id].keys()):
             set_group = dsout.createGroup(key)
@@ -119,30 +122,32 @@ class process_reaches():
         # nr=np.max(mm_data['nr'][:].data)
         nr=mm_data.dimensions['nr'].size
 
-        # determine number of times in the set file
-        tsf=list(mm_data['t'][:].data) #setfile number of times - same for all reaches    
-        ntsf=len(tsf)
-
-        # Initialize an array with np.nan of the same size as self.tswot
-        output_Qsetfile = np.full(len(self.tswot), np.nan)
-        output_qu_setfile = np.full(len(self.tswot), np.nan)
-
-        # Convert tsf and self.tswot to numpy arrays for easy indexing
-        tsf = np.array(tsf)
+        # setfile times - same for all reaches
+        tsf = np.array(mm_data['t'][:].data)
         tswot = np.array(self.tswot)
 
-        # Loop through each index in self.tswot
-        for i, tswot_index in enumerate(tswot):
-            if tswot_index in tsf:
-                tsf_index = np.where(tsf == tswot_index)[0][0]
-                
-                # Grab the relevant data from mm_data based on the tsf index
-                output_Qsetfile[i] = mm_data['allq'][reach_index][tsf_index]
-                output_qu_setfile[i] = mm_data['q_u'][reach_index][tsf_index]
+        # Read this reach's rows once instead of once per time step
+        allq_row = mm_data['allq'][reach_index, :]
+        qu_row = mm_data['q_u'][reach_index, :]
+        if np.ma.isMaskedArray(allq_row):
+            allq_row = allq_row.astype(float).filled(np.nan)
+        if np.ma.isMaskedArray(qu_row):
+            qu_row = qu_row.astype(float).filled(np.nan)
 
-        # Now output_* arrays will contain the data from mm_data corresponding to self.tswot indexes
-        # and np.nan for the indices that don't match.
-        
+        # Match each SWOT time to the first equal setfile time (vectorized).
+        # np.unique returns sorted unique times plus the first index of each.
+        uniq_t, first_idx = np.unique(tsf, return_index=True)
+        pos = np.searchsorted(uniq_t, tswot)
+        pos_clipped = np.clip(pos, 0, len(uniq_t) - 1)
+        matched = (pos < len(uniq_t)) & (uniq_t[pos_clipped] == tswot)
+        src = first_idx[pos_clipped]
+
+        # np.nan wherever a SWOT time has no matching setfile time
+        output_Qsetfile = np.full(len(tswot), np.nan)
+        output_qu_setfile = np.full(len(tswot), np.nan)
+        output_Qsetfile[matched] = allq_row[src[matched]]
+        output_qu_setfile[matched] = qu_row[src[matched]]
+
 
         self.data_dict[reach_id][os.path.basename(a_file).split('_')[0]] = {
                 'A0hat': mm_data['A0hat'][reach_index],
@@ -171,7 +176,11 @@ class process_reaches():
     def parse_data(self):
 
 
-        for reach_id in self.all_reach_ids:
+        total = len(self.all_reach_ids)
+        start = time.time()
+        for n, reach_id in enumerate(self.all_reach_ids, start=1):
+            if n == 1 or n % 25 == 0 or n == total:
+                print(f'[{time.time() - start:8.1f}s] reach {n}/{total} ({reach_id})', flush=True)
             self.reach_id = reach_id
 
             self.data_dict = {
@@ -188,7 +197,7 @@ class process_reaches():
             self.reach_nt = self.find_reach_nt(reach_id = reach_id)
 
             
-            self.reach_outfiles = glob.glob(os.path.join(self.indir, f'*{reach_id}*'))
+            self.reach_outfiles = self.reach_files[reach_id]
 
             for a_file in self.reach_outfiles:
                 self.extract_mm_data(a_file = a_file, reach_id = reach_id)
